@@ -4,9 +4,9 @@ COG Header Analyzer — no GDAL required.
 Parses TIFF/BigTIFF binary structure to measure header size and report IFD layout.
 
 Usage:
-  python3 cog_header.py file1.tif file2.tif ...
-  python3 cog_header.py /path/to/dir/*.tif
-  python3 cog_header.py .                    # finds all .tif in CWD
+  python3 analyze_cog_header.py file1.tif file2.tif ...
+  python3 analyze_cog_header.py /path/to/dir/*.tif
+  python3 analyze_cog_header.py .                    # finds all .tif in CWD
 """
 
 import struct
@@ -25,11 +25,39 @@ TAG_NAMES = {
     34735: 'GeoKeyDirectory', 42112: 'GDAL_METADATA',
 }
 TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2,
-              9: 4, 10: 8, 11: 4, 12: 8, 13: 4, 16: 8}
-TYPE_FMTS = {3: 'H', 4: 'I', 5: 'I'}
+              9: 4, 10: 8, 11: 4, 12: 8, 13: 4, 16: 8, 17: 8,
+              18: 8}
+TYPE_FMTS = {3: 'H', 4: 'I', 5: 'I', 16: 'Q'}
+OFFSET_TYPE_FMTS = {3: 'H', 4: 'I', 16: 'Q'}
 COMPRESSION = {1: 'None', 5: 'LZW', 7: 'JPEG', 8: 'DEFLATE',
                32946: 'DEFLATE', 34712: 'JPEG2000', 50001: 'ZSTD',
                50002: 'ZLIB'}
+
+
+def minimum_positive_values(f, position, count, endian, fmt_char, item_size,
+                            file_size):
+    """Return the smallest non-zero integer in a TIFF tag value array."""
+    total = count * item_size
+    if position < 0 or total > file_size - position:
+        raise ValueError('TIFF tag data lies outside the file')
+
+    f.seek(position)
+    result = None
+    remaining = count
+    chunk_items = max(1, 65536 // item_size)
+    value_fmt = endian + fmt_char
+
+    while remaining:
+        number = min(remaining, chunk_items)
+        data = f.read(number * item_size)
+        if len(data) != number * item_size:
+            raise ValueError('Truncated TIFF tag data')
+        for (value,) in struct.iter_unpack(value_fmt, data):
+            if value and (result is None or value < result):
+                result = value
+        remaining -= number
+
+    return result
 
 
 def analyze(fp):
@@ -49,7 +77,9 @@ def analyze(fp):
             bigtiff, off_sz, off_fmt, cnt_fmt, tag_sz = False, 4, endian + 'I', endian + 'H', 12
         elif magic == 43:
             bigtiff, off_sz, off_fmt, cnt_fmt, tag_sz = True, 8, endian + 'Q', endian + 'Q', 20
-            f.read(4)  # offset_size (8) + always-zero
+            offset_size, reserved = struct.unpack(endian + 'HH', f.read(4))
+            if offset_size != 8 or reserved != 0:
+                return None
         else:
             return None
 
@@ -78,14 +108,17 @@ def analyze(fp):
                 f.seek(tags_start + i * tag_sz)
                 tid = struct.unpack(endian + 'H', f.read(2))[0]
                 ttype = struct.unpack(endian + 'H', f.read(2))[0]
-                ts = TYPE_SIZES.get(ttype, 1)
+                ts = TYPE_SIZES.get(ttype)
                 tcnt = struct.unpack(endian + ('Q' if bigtiff else 'I'),
                                      f.read(8 if bigtiff else 4))[0]
                 vp = f.tell()
+                if ts is None:
+                    continue
                 total = tcnt * ts
                 name = TAG_NAMES.get(tid, f'T{tid}')
 
                 if total <= off_sz:
+                    data_off = vp
                     fmt_char = TYPE_FMTS.get(ttype)
                     if fmt_char and tid in (256, 257, 259, 322, 323):
                         f.seek(vp)
@@ -98,13 +131,19 @@ def analyze(fp):
                 else:
                     data_off = struct.unpack(off_fmt, f.read(off_sz))[0]
                     this_ext = max(this_ext, data_off + total)
-                    if name in ('TileOffsets', 'StripOffsets'):
-                        f.seek(data_off)
-                        ft = struct.unpack(off_fmt, f.read(off_sz))[0]
-                        if first_tile_offset is None or ft < first_tile_offset:
-                            first_tile_offset = ft
-                        info['first_data_off'] = ft
-                        info['n_tiles'] = tcnt
+
+                if name in ('TileOffsets', 'StripOffsets'):
+                    offset_fmt_char = OFFSET_TYPE_FMTS.get(ttype)
+                    if offset_fmt_char:
+                        ft = minimum_positive_values(
+                            f, data_off, tcnt, endian, offset_fmt_char, ts,
+                            fsize,
+                        )
+                        if ft is not None:
+                            if first_tile_offset is None or ft < first_tile_offset:
+                                first_tile_offset = ft
+                            info['first_data_off'] = ft
+                    info['n_tiles'] = tcnt
 
             max_ext = max(max_ext, this_ext)
             if w and h:
@@ -125,7 +164,10 @@ def analyze(fp):
         'endian': 'LE' if endian == '<' else 'BE',
         'format': 'BigTIFF' if bigtiff else 'Classic',
         'n_ifds': len(ifds),
-        'header_bytes': max_ext,
+        # A COG header/prefix is everything before the earliest image block.
+        # Keep the parsed metadata boundary as a separate diagnostic value.
+        'header_bytes': first_tile_offset if first_tile_offset is not None else max_ext,
+        'metadata_end_bytes': max_ext,
         'first_tile': first_tile_offset,
         'ifds': ifds,
     }
@@ -148,9 +190,12 @@ def print_summary(r):
     print(f"IFDs:        {r['n_ifds']} ({r['ifds'][0]['label']} + {r['n_ifds'] - 1} overviews)")
     print(f"Header:      {format_size(r['header_bytes'])} ({r['header_bytes']:,} bytes)")
     print(f"             {r['header_bytes']/r['fsize']*100:.4f}% of file")
+    print(f"Metadata end:{format_size(r['metadata_end_bytes']):>9s} "
+          f"({r['metadata_end_bytes']:,} bytes)")
     if r['first_tile']:
-        print(f"First tile:  offset {r['first_tile']:,}  "
-              f"(gap after header: {r['first_tile'] - r['header_bytes']:,} bytes)")
+        print(f"First data:  offset {r['first_tile']:,}  "
+              f"(gap after metadata: "
+              f"{r['first_tile'] - r['metadata_end_bytes']:,} bytes)")
     print()
 
     for ifd in r['ifds']:
@@ -163,7 +208,7 @@ def print_summary(r):
         dim_str = f'{dims[0]}×{dims[1]}' if dims else '?'
         tile_str = f', tiles {tiles[0]}×{tiles[1]}' if tiles else ''
         print(f"  [{label:4s}] {dim_str:>16s}{tile_str:<20s} "
-              f"compr: {comp:<8s}  [{nt} tile ptrs]")
+              f"compr: {comp:<8s}  [{nt} data-block ptrs]")
 
 
 def print_table_header():
