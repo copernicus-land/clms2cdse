@@ -16,12 +16,15 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, asdict
 import csv
 from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,12 +34,37 @@ logging.basicConfig(
 log = logging.getLogger("convert_to_cog")
 
 
-"""
-GDAL not installed on your PATH #tonnudottir added to test
-"""
-GDALBUILDVRT = r"C:\ProgramData\anaconda3\Library\bin\gdalbuildvrt.exe"
-GDALTRANSLATE = r"C:\ProgramData\anaconda3\Library\bin\gdal_translate.exe"
-GDALINFO = r"C:\ProgramData\anaconda3\Library\bin\gdalinfo.exe"
+@lru_cache(maxsize=None)
+def find_gdal_utility(name: str) -> str:
+    """Find a GDAL command on PATH or in the active Python/Conda install."""
+    # Optional explicit override, useful for non-standard installations.
+    if gdal_bin := os.environ.get("GDAL_BIN"):
+        found = shutil.which(name, path=str(Path(gdal_bin).expanduser()))
+        if found:
+            return found
+
+    found = shutil.which(name)
+    if found:
+        return found
+
+    # Conda puts GDAL executables in Library/bin on Windows. Regular virtual
+    # environments and Linux installs normally put them in <prefix>/bin.
+    search_dirs: list[Path] = []
+    prefixes = dict.fromkeys(
+        (Path(sys.prefix), Path(sys.base_prefix), Path(sys.executable).parent)
+    )
+    for prefix in prefixes:
+        search_dirs.extend((prefix / "Library" / "bin", prefix / "bin", prefix))
+
+    for directory in search_dirs:
+        found = shutil.which(name, path=str(directory))
+        if found:
+            return found
+
+    raise FileNotFoundError(
+        f"Cannot find GDAL utility '{name}'. Install GDAL and ensure its bin "
+        "directory is on PATH, or set GDAL_BIN to that directory."
+    )
 
 
 # ── Settings ────────────────────────────────────────────────────────
@@ -187,8 +215,7 @@ def build_vrt(input_path: str, output_path: str, settings: CogSettings) -> str:
         vrt_dir,
         f"{os.path.splitext(os.path.basename(output_path))[0]}.vrt",
     )
-    run([GDALBUILDVRT, "-overwrite", vrt_path, input_path], settings.dry_run)
-    #run(["gdalbuildvrt", "-overwrite", vrt_path, input_path], settings.dry_run)
+    run([find_gdal_utility("gdalbuildvrt"), "-overwrite", vrt_path, input_path], settings.dry_run)
 
     if settings.strip_palette:
         strip_palette_from_vrt(vrt_path, settings.dry_run)
@@ -222,7 +249,7 @@ def strip_palette_from_vrt(vrt_path: str, dry_run: bool = False):
 def build_cog(input_path: str, output_path: str, settings: CogSettings) -> str:
     """Convert a source raster directly to COG."""
     cmd = [
-        GDALTRANSLATE, #tonnudottir changed from gdal_translate
+        find_gdal_utility("gdal_translate"),
         "-of", "COG",
         "-co", f"COMPRESS={settings.compress}",
         "-co", f"PREDICTOR={settings.predictor}",
@@ -246,7 +273,7 @@ def build_cog(input_path: str, output_path: str, settings: CogSettings) -> str:
 
 def validate_cog(output: str, dry_run: bool = False):
     """Step 3: Quick validation via gdalinfo."""
-    result = run([GDALINFO, output], dry_run) #tonnudottir changed from gdalinfo 
+    result = run([find_gdal_utility("gdalinfo"), output], dry_run)
     if not dry_run:
         for line in result.stdout.splitlines():
             if any(k in line for k in ["Size", "LAYOUT", "Band 1", "Overviews:"]):
@@ -274,7 +301,7 @@ def collect_gdal_info(file_path: str) -> dict:
     }
 
     try:
-        info = run([GDALINFO, file_path], False)
+        info = run([find_gdal_utility("gdalinfo"), file_path], False)
 
         if os.path.exists(file_path):
             result["size_mb"] = round(
@@ -377,6 +404,17 @@ def append_report_row(
 
 def pipeline(settings: CogSettings):
     """Run the full pipeline."""
+    required_utilities = ["gdal_translate", "gdalinfo"]
+    if settings.strip_palette:
+        required_utilities.append("gdalbuildvrt")
+    try:
+        for utility in required_utilities:
+            resolved = find_gdal_utility(utility)
+            log.info(f"Using {utility}: {resolved}")
+    except FileNotFoundError as exc:
+        log.error(exc)
+        raise SystemExit(1) from exc
+
     t0 = time.time()
     log.info("=" * 60)
     log.info("COG Builder Pipeline")
