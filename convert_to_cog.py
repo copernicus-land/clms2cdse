@@ -24,7 +24,25 @@ Excel reporting requires openpyxl. GDAL command-line utilities must be installed
 COG structure analysis and compliance checks use the Rust ``cog_analyzer``
 tool (install with ``cargo install --git
 https://github.com/j-musial/cog_analyzer`` or set ``COG_ANALYZER_BIN``).
+
+Windows installation (need admin rights to install Visual C++ build tools):
+1) winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+2) winget install --id Rustlang.Rustup -e
+3) cargo install --git https://github.com/j-musial/cog_analyzer
+
+
+In LINUX (easy to install witout admin rights):
+1) sudo apt update
+2) sudo apt install -y curl build-essential pkg-config
+3) curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+4) source "$HOME/.cargo/env"
+5) cargo install --git https://github.com/j-musial/cog_analyzer
+
+Test the installation with
+cargo --version
+rustc --version
 """
+
 
 import argparse
 import json
