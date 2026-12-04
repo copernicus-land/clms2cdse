@@ -21,6 +21,9 @@ Example:
 
 S3 objects are staged one at a time on local disk. S3 access requires boto3;
 Excel reporting requires openpyxl. GDAL command-line utilities must be installed.
+COG structure analysis and compliance checks use the Rust ``cog_analyzer``
+tool (install with ``cargo install --git
+https://github.com/j-musial/cog_analyzer`` or set ``COG_ANALYZER_BIN``).
 """
 
 import argparse
@@ -40,7 +43,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlparse
 
-from analyze_cog_header import analyze
+import cog_analyzer
 
 logging.basicConfig(
     level=logging.INFO,
@@ -392,40 +395,77 @@ def build_cog(input_path: str, output_path: str, settings: CogSettings) -> str:
 
 
 def validate_cog(output: str, dry_run: bool = False):
-    """Step 3: Quick validation via gdalinfo."""
+    """Step 3: Validate with gdalinfo and check COG compliance."""
     result = run([find_gdal_utility("gdalinfo"), output], dry_run)
-    if not dry_run:
-        for line in result.stdout.splitlines():
-            if any(k in line for k in ["Size", "LAYOUT", "Band 1", "Overviews:"]):
-                log.info(f"  {line.strip()}")
-        size_mb = os.path.getsize(output) / (1024 * 1024)
-        log.info(f"Output size: {size_mb:,.1f} MB")
+    if dry_run:
+        return
+
+    for line in result.stdout.splitlines():
+        if any(k in line for k in ["Size", "LAYOUT", "Band 1", "Overviews:"]):
+            log.info(f"  {line.strip()}")
+    size_mb = os.path.getsize(output) / (1024 * 1024)
+    log.info(f"Output size: {size_mb:,.1f} MB")
+
+    try:
+        compliant, errors, warnings = cog_analyzer.validate(output)
+    except (RuntimeError, ValueError) as exc:
+        log.warning(f"COG compliance check skipped: {exc}")
+        return
+
+    if compliant:
+        log.info("COG compliance: valid COG")
+    else:
+        log.error(f"COG compliance: NOT compliant ({len(errors)} error(s))")
+        for error in errors:
+            log.error(f"  {error}")
+    for warning in warnings:
+        log.warning(f"  {warning}")
 
 
 def collect_tiff_info(file_path: str) -> dict:
-    """Collect report fields using the shared TIFF header analyzer."""
-    analysis = analyze(file_path)
-    if analysis is None:
-        raise ValueError(f"Not a valid TIFF file: {file_path}")
+    """Collect report fields using the Rust cog_analyzer tool."""
+    analysis = cog_analyzer.analyze(file_path)
 
-    main_ifd = analysis["ifds"][0] if analysis["ifds"] else {}
-    dimensions = main_ifd.get("dims") or (None, None)
-    tiles = main_ifd.get("tiles") or (None, None)
+    ifds = analysis.get("ifds") or []
+    main_ifd = next(
+        (ifd for ifd in ifds if ifd.get("role") == "main"),
+        ifds[0] if ifds else {},
+    )
+
+    first_data_offset = analysis.get("first_image_data_offset")
+    metadata_end_bytes = max(
+        (
+            entry["end"]
+            for entry in analysis.get("byte_map", [])
+            if entry.get("kind") in {"ifd_directory", "tag_value"}
+        ),
+        default=None,
+    )
 
     return {
         "file": file_path,
-        "size_mb": round(analysis["fsize"] / (1024 * 1024), 2),
-        "width": dimensions[0],
-        "height": dimensions[1],
-        "compression": main_ifd.get("compression"),
-        "block_x": tiles[0],
-        "block_y": tiles[1],
-        "overview_count": max(analysis["n_ifds"] - 1, 0),
-        "tiff_format": analysis["format"],
-        "byte_order": analysis["endian"],
-        "header_bytes": analysis["header_bytes"],
-        "metadata_end_bytes": analysis["metadata_end_bytes"],
-        "first_data_offset": analysis["first_tile"],
+        "size_mb": round(analysis.get("size", 0) / (1024 * 1024), 2),
+        "width": main_ifd.get("width"),
+        "height": main_ifd.get("height"),
+        "compression": main_ifd.get("compression_name"),
+        "block_x": main_ifd.get("block_width"),
+        "block_y": main_ifd.get("block_height"),
+        "overview_count": sum(
+            1 for ifd in ifds if str(ifd.get("role", "")).startswith("overview")
+        ),
+        "tiff_format": (
+            "BigTIFF" if "Big" in str(analysis.get("format", "")) else "Classic"
+        ),
+        "byte_order": (
+            "LE" if str(analysis.get("byte_order", "")).startswith("little") else "BE"
+        ),
+        "header_bytes": (
+            first_data_offset if first_data_offset is not None else metadata_end_bytes
+        ),
+        "metadata_end_bytes": (
+            metadata_end_bytes if metadata_end_bytes is not None else first_data_offset
+        ),
+        "first_data_offset": first_data_offset,
     }
 
 
@@ -630,6 +670,14 @@ def _pipeline_impl(
     except FileNotFoundError as exc:
         log.error(exc)
         raise SystemExit(1) from exc
+
+    try:
+        log.info(f"Using cog_analyzer: {cog_analyzer.find_cog_analyzer()}")
+    except RuntimeError as exc:
+        if settings.report_file:
+            log.error(exc)
+            raise SystemExit(1) from exc
+        log.warning(f"{exc} COG compliance checks will be skipped.")
 
     if settings.work_dir and is_s3_path(settings.work_dir):
         raise ValueError("--work-dir must be a local directory")
